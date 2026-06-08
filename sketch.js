@@ -8,6 +8,10 @@ let handPose;
 let hands = [];
 let isModelReady = false;
 
+// 遊戲物件變數
+let holes = []; // 儲存牆壁上的破洞
+let score = 0;  // 遊戲分數
+
 function setup() {
   // 調整畫布
   createCanvas(windowWidth, windowHeight);
@@ -27,8 +31,18 @@ function setup() {
     });
   });
 }
-function drawGameScreen() {
 
+// 隨機產生破洞的函式
+function spawnHoles() {
+  holes = [];
+  let gameWidth = width - uiWidth;
+  // 隨機產生 5 個破洞
+  for (let i = 0; i < 5; i++) {
+    holes.push({ x: random(50, gameWidth - 50), y: random(50, height - 50), size: random(50, 100), isPatched: false });
+  }
+}
+
+function drawGameScreen() {
   
   let gameWidth = width - uiWidth; // 計算左側遊戲區的寬度
   
@@ -43,11 +57,22 @@ function drawGameScreen() {
   image(video, 0, 0, gameWidth, height);
   pop();
   
-  // 繪製手部骨架：點與點之間連線
-  if (hands.length > 0) {
-    // 取得偵測到的第一隻手
-    let hand = hands[0];
+  // 繪製手部骨架：點與點之間連線 (支援多隻手)
+  for (let i = 0; i < hands.length; i++) {
+    let hand = hands[i];
     drawHandSkeleton(hand, gameWidth, height);
+    
+    // 檢查手部是否碰到破洞
+    checkCollision(hand, gameWidth, height);
+  }
+  
+  // 繪製破洞
+  for (let hole of holes) {
+    if (!hole.isPatched) {
+      fill(80, 80, 80, 200); // 深灰色代表破洞
+      noStroke();
+      ellipse(hole.x, hole.y, hole.size);
+    }
   }
   
   // ===============================
@@ -63,6 +88,40 @@ function drawGameScreen() {
   
   textSize(28);
   text("補牆大師", uiCenterX, 50);
+  
+  // 顯示分數
+  textSize(24);
+  fill(100);
+  text("分數: " + score, uiCenterX, 120);
+}
+
+// 檢查碰撞邏輯：判斷食指指尖是否碰到破洞
+function checkCollision(hand, gameWidth, gameHeight) {
+  // 取得食指指尖 (節點 8)
+  let indexFinger = hand.keypoints[8];
+  
+  // 將食指的攝影機座標轉換到遊戲畫面座標 (與骨架繪製相同邏輯)
+  let mappedX = map(indexFinger.x, 0, video.width || 640, 0, gameWidth);
+  let mappedY = map(indexFinger.y, 0, video.height || 480, 0, gameHeight);
+  let fingerX = gameWidth - mappedX; // 水平翻轉
+  let fingerY = mappedY;
+
+  for (let i = 0; i < holes.length; i++) {
+    let hole = holes[i];
+    if (!hole.isPatched) {
+      // 計算手指與破洞中心的距離
+      let d = dist(fingerX, fingerY, hole.x, hole.y);
+      if (d < hole.size / 2) {
+        hole.isPatched = true; // 標記為已補好
+        score += 10;           // 加分
+        
+        // 如果所有洞都被補好了，產生新的一批
+        if (holes.every(h => h.isPatched)) {
+          setTimeout(spawnHoles, 500); // 延遲半秒產生新洞
+        }
+      }
+    }
+  }
 }
 
 function drawStartScreen() {
@@ -95,6 +154,8 @@ function mousePressed() {
   if (gameState === "START" && isModelReady) {
     gameState = "PLAYING";
     drawingPath = []; // 進入遊戲時清空可能殘留的軌跡
+    score = 0;        // 分數歸零
+    spawnHoles();     // 產生第一批破洞
   }
 }
 
