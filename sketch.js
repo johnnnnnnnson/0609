@@ -9,8 +9,11 @@ let hands = [];
 let isModelReady = false;
 
 // 遊戲物件變數
-let tasks = []; // 儲存左右手的圖形任務
 const HOVER_THRESHOLD = 30; // 停頓 30 幀 (約 0.5 秒) 以確認連線
+let activeShapes = []; // 玩家完成並可互動的圖形
+let draggedShape = null; // 正在被握拳拖拉的圖形
+let prevPinchDist = 0; // 雙手縮放的前一次距離計算
+let blueprint = { pts: [], sides: 0, name: "" }; // 門上的密碼鎖藍圖
 let score = 0; // 遊戲分數
 let level = 1; // 遊戲關卡 (決定難度)
 let timeLeft = 60; // 倒數計時
@@ -23,6 +26,47 @@ let handStates = {
   "Left": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null },
   "Right": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null }
 };
+
+// ===============================
+// 實體化可拖曳、縮放的圖形類別
+// ===============================
+class DraggableShape {
+  constructor(pts) {
+    this.pts = pts.slice(); // 複製陣列
+    this.cx = 0; this.cy = 0;
+    for (let p of pts) { this.cx += p.x; this.cy += p.y; }
+    this.cx /= pts.length;
+    this.cy /= pts.length;
+    this.x = this.cx;
+    this.y = this.cy;
+    this.scale = 1.0;
+    // 給予半透明隨機色彩
+    this.color = color(random(100, 255), random(100, 255), random(100, 255), 180);
+    this.isDragging = false;
+  }
+  draw() {
+    push();
+    translate(this.x, this.y);
+    scale(this.scale);
+    if (this.isDragging) stroke(255, 255, 0); // 拖拉時顯示黃色邊框
+    else stroke(255);
+    strokeWeight(4);
+    fill(this.color);
+    beginShape();
+    for (let p of this.pts) vertex(p.x - this.cx, p.y - this.cy);
+    endShape(CLOSE);
+    // 畫出頂點裝飾
+    noStroke(); fill(255);
+    for (let p of this.pts) circle(p.x - this.cx, p.y - this.cy, 15);
+    pop();
+  }
+  getTransformedPts() {
+    return this.pts.map(p => ({ x: this.x + (p.x - this.cx) * this.scale, y: this.y + (p.y - this.cy) * this.scale }));
+  }
+  isPointInside(px, py) {
+    return dist(px, py, this.x, this.y) < 100 * this.scale; // 簡單的半徑碰撞判定
+  }
+}
 
 function setup() {
   // 調整畫布
@@ -44,19 +88,30 @@ function setup() {
   });
 }
 
-// 產生左右手雙重任務
-function spawnTasks() {
-  tasks = [];
+// 產生門鎖藍圖
+function spawnBlueprint() {
+  let gameWidth = width - uiWidth;
+  let cx = gameWidth / 2;
+  let cy = height / 2;
+  let r = random(120, 200);
   
   // 決定此關卡的題目難度 (邊數)
-  let maxSides = min(3 + floor((level - 1) / 2), 6);
-  let leftSides = floor(random(3, maxSides + 1));
-  let rightSides = floor(random(3, maxSides + 1));
+  let maxSides = min(3 + floor((level - 1) / 2), 8);
+  blueprint.sides = floor(random(3, maxSides + 1));
+  blueprint.pts = createPolygon(cx, cy, r, blueprint.sides);
+  blueprint.name = getShapeName(blueprint.sides);
   
-  // 左手任務
-  tasks.push({ requiredHand: "Left", targetSides: leftSides, name: getShapeName(leftSides), color: color(0, 255, 255), completed: false });
-  // 右手任務
-  tasks.push({ requiredHand: "Right", targetSides: rightSides, name: getShapeName(rightSides), color: color(255, 100, 255), completed: false });
+  activeShapes = []; // 進入新關時清除畫面上已畫的圖形
+  draggedShape = null;
+}
+
+function createPolygon(cx, cy, r, sides) {
+  let shape = [];
+  for (let i = 0; i < sides; i++) {
+    let angle = map(i, 0, sides, 0, TWO_PI) - HALF_PI;
+    shape.push({ x: cx + r * cos(angle), y: cy + r * sin(angle) });
+  }
+  return shape;
 }
 
 function getShapeName(sides) {
@@ -88,18 +143,23 @@ function drawGameScreen() {
   image(video, 0, 0, gameWidth, height);
   pop();
   
-  // 繪製手部骨架，並根據左右手給予不同顏色
+  // 繪製手部骨架
   for (let i = 0; i < hands.length; i++) {
     let hand = hands[i];
-    // p5.js 翻轉後，左手與右手的標籤會對應物理位置，用不同顏色區分
     let col = hand.handedness === "Left" ? color(0, 255, 255) : color(255, 100, 255);
     drawHandSkeleton(hand, gameWidth, height, col);
   }
   
-  // 更新與檢查左右手自由繪製邏輯
-  processFreeDrawing(gameWidth, height);
+  // 偵測所有手勢：畫圖、縮放、拖曳
+  handleGestures(gameWidth, height);
+
+  drawBlueprint(); // 畫鎖頭
   
-  drawFreeDrawing();
+  // 繪製所有完成的物理圖形
+  for (let s of activeShapes) s.draw();
+
+  drawFreeDrawing(); // 繪製正在畫的線條
+  drawTrashCan(gameWidth, height); // 畫垃圾桶
   
   // ===============================
   // 2. 側邊引導專區 UI
@@ -113,7 +173,7 @@ function drawGameScreen() {
   let uiCenterX = gameWidth + (uiWidth / 2); // UI 專區的中心 X 座標
   
   textSize(28);
-  text("補牆大師", uiCenterX, 50);
+  text("密碼鎖大門", uiCenterX, 50);
   
   textSize(24);
   text("關卡: " + level, uiCenterX, 100);
@@ -127,25 +187,128 @@ function drawGameScreen() {
   else fill(50);
   text("時間: " + timeLeft + "s", uiCenterX, 180);
 
-  // 顯示左右手任務
   textSize(20);
-  for (let i = 0; i < tasks.length; i++) {
-    let t = tasks[i];
-    let yPos = 260 + i * 90;
-    if (t.completed) {
-      fill(150);
-      text("✅ 完成", uiCenterX, yPos);
-    } else {
-      fill(t.color);
-      let handStr = t.requiredHand === "Left" ? "左手 (青色)" : "右手 (紫色)";
-      text(handStr, uiCenterX, yPos - 15);
-      text("畫出 " + t.name, uiCenterX, yPos + 15);
-    }
-  }
+  fill(150);
+  text("目標鎖頭圖形:\n" + blueprint.name, uiCenterX, 250);
 
   textSize(16);
   fill(150);
-  text("停頓建立頂點，移動畫線\n連回起點以完成圖形\n(依題目自由繪製)", uiCenterX, height - 80);
+  text("停頓畫點，移動劃線\n" +
+       "連回起點生成圖形\n\n" +
+       "雙手捏合可縮放圖形\n" +
+       "單手握拳可拖拉圖形\n" +
+       "拉至右下角垃圾桶刪除\n\n" +
+       "對齊門上的藍圖解鎖！", uiCenterX, height - 120);
+}
+
+// ===============================
+// 統整手勢偵測邏輯
+// ===============================
+function handleGestures(gameWidth, gameHeight) {
+  function getMappedPt(pt) {
+    let mappedX = map(pt.x, 0, video.width || 640, 0, gameWidth);
+    let mappedY = map(pt.y, 0, video.height || 480, 0, gameHeight);
+    return { x: gameWidth - mappedX, y: mappedY };
+  }
+
+  let pinchingHands = hands.filter(h => isPinching(h));
+  let fistHands = hands.filter(h => isFist(h) && !isPinching(h));
+
+  // 1. 雙手捏合 -> 縮放圖形
+  if (pinchingHands.length >= 2) {
+    let p1 = getMappedPt(pinchingHands[0].keypoints[8]);
+    let p2 = getMappedPt(pinchingHands[1].keypoints[8]);
+    let currentDist = dist(p1.x, p1.y, p2.x, p2.y);
+    let midX = (p1.x + p2.x) / 2;
+    let midY = (p1.y + p2.y) / 2;
+
+    if (prevPinchDist > 0) {
+      let scaleRatio = currentDist / prevPinchDist;
+      // 找出距離雙手中心最近的圖形
+      let closest = null;
+      let record = 200;
+      for (let s of activeShapes) {
+        let d = dist(midX, midY, s.x, s.y);
+        if (d < record) { record = d; closest = s; }
+      }
+      if (closest) {
+        closest.scale *= scaleRatio;
+        closest.scale = constrain(closest.scale, 0.2, 5.0); // 限制縮放範圍
+      }
+    }
+    prevPinchDist = currentDist;
+    draggedShape = null; // 中斷拖拉
+    return; // 執行縮放時不畫圖也不拖拉
+  } else {
+    prevPinchDist = 0;
+  }
+
+  // 2. 單手握拳 -> 拖曳圖形
+  if (fistHands.length >= 1) {
+    let wrist = getMappedPt(fistHands[0].keypoints[0]); // 使用手腕座標比較穩定
+
+    if (!draggedShape) {
+      // 嘗試抓取
+      for (let s of activeShapes) {
+        if (s.isPointInside(wrist.x, wrist.y)) {
+          draggedShape = s;
+          s.isDragging = true;
+          // 移到陣列最後面 (顯示在最上層)
+          activeShapes.splice(activeShapes.indexOf(s), 1);
+          activeShapes.push(s);
+          break;
+        }
+      }
+    }
+
+    if (draggedShape) {
+      draggedShape.x = wrist.x;
+      draggedShape.y = wrist.y;
+    }
+    return; // 執行拖拉時不畫圖
+  } else {
+    if (draggedShape) {
+      draggedShape.isDragging = false;
+      checkDrop(draggedShape, gameWidth, gameHeight); // 檢查放開後是否丟垃圾桶或解鎖
+      draggedShape = null;
+    }
+  }
+
+  // 3. 空手 -> 自由畫圖
+  processFreeDrawing(gameWidth, gameHeight);
+}
+
+// 檢查拖曳放開後的結果 (垃圾桶 or 藍圖比對)
+function checkDrop(shape, gameWidth, gameHeight) {
+  // a. 垃圾桶判定
+  if (shape.x > gameWidth - 100 && shape.y > gameHeight - 100) {
+    activeShapes.splice(activeShapes.indexOf(shape), 1);
+    return;
+  }
+
+  // b. 藍圖解鎖判定 (形狀邊數需一致)
+  if (shape.pts.length === blueprint.sides) {
+    let transformed = shape.getTransformedPts();
+    let matchCount = 0;
+    
+    for (let bPt of blueprint.pts) {
+      for (let sPt of transformed) {
+        // 允許 60 像素的對齊誤差
+        if (dist(bPt.x, bPt.y, sPt.x, sPt.y) < 60) {
+          matchCount++;
+          break;
+        }
+      }
+    }
+    
+    // 如果所有點都有對應上
+    if (matchCount >= blueprint.sides) {
+      score += 50 + level * 10;
+      level++;
+      timeLeft += 10; // 獎勵時間
+      spawnBlueprint(); // 產生下一關
+    }
+  }
 }
 
 // 獨立處理左右手自由繪圖邏輯
@@ -165,14 +328,6 @@ function processFreeDrawing(gameWidth, gameHeight) {
     let state = handStates[h];
     let finger = indexFingers[h];
     
-    // 如果該手已完成任務，就不處理繪圖
-    let task = tasks.find(t => t.requiredHand === h);
-    if (!task || task.completed) {
-      state.points = [];
-      state.hoverFrames = 0;
-      continue;
-    }
-
     if (finger) {
       state.currentPos = finger;
       
@@ -203,7 +358,8 @@ function processFreeDrawing(gameWidth, gameHeight) {
             }
             
             if (closed) {
-              checkTaskCompletion(h, state.points.length);
+              // 封閉成功！產生一個實體物理圖形
+              activeShapes.push(new DraggableShape(state.points));
               state.points = []; // 畫完後清空重新開始
             } else {
               // 加入新頂點
@@ -226,35 +382,11 @@ function processFreeDrawing(gameWidth, gameHeight) {
   }
 }
 
-function checkTaskCompletion(handType, vertexCount) {
-  for (let t of tasks) {
-    if (t.requiredHand === handType && !t.completed) {
-      // 檢查頂點數量是否符合任務要求
-      if (t.targetSides === vertexCount) {
-        t.completed = true;
-        score += 30 + level * 10; // 答對加分
-      }
-      // 若畫錯形狀（點數量不對），剛好也會在上個步驟被清空重來
-    }
-  }
-  
-  // 檢查是否雙手都已完成
-  if (tasks.length > 0 && tasks.every(t => t.completed)) {
-    level++;
-    timeLeft += 10; // 獎勵時間
-    tasks = []; // 暫時清空避免重複觸發
-    setTimeout(spawnTasks, 1500); // 1.5秒後產生新關卡
-  }
-}
-
 function drawFreeDrawing() {
   let handsToProcess = ["Left", "Right"];
   for (let h of handsToProcess) {
     let state = handStates[h];
-    let task = tasks.find(t => t.requiredHand === h);
-    if (!task || task.completed) continue;
-    
-    let col = task.color;
+    let col = h === "Left" ? color(0, 255, 255) : color(255, 100, 255);
     
     if (state.points.length > 0) {
       // 1. 畫已連好的實線
@@ -303,13 +435,41 @@ function drawFreeDrawing() {
   }
 }
 
+function drawBlueprint() {
+  if (blueprint.pts.length > 0) {
+    drawingContext.setLineDash([15, 15]);
+    stroke(255, 255, 255, 120);
+    strokeWeight(8);
+    noFill();
+    beginShape();
+    for (let pt of blueprint.pts) vertex(pt.x, pt.y);
+    endShape(CLOSE);
+    drawingContext.setLineDash([]);
+    
+    noStroke(); fill(255, 255, 255, 200);
+    for (let pt of blueprint.pts) circle(pt.x, pt.y, 20);
+  }
+}
+
+function drawTrashCan(gameWidth, gameHeight) {
+  push();
+  fill(255, 50, 50, 150);
+  noStroke();
+  rect(gameWidth - 100, gameHeight - 100, 100, 100, 20);
+  fill(255);
+  textAlign(CENTER, CENTER);
+  textSize(40);
+  text("🗑️", gameWidth - 50, gameHeight - 50);
+  pop();
+}
+
 function drawStartScreen() {
   background(50);
   
   fill(255);
   textAlign(CENTER, CENTER);
   textSize(64);
-  text("補牆大師", width / 2, height / 2 - 100);
+  text("密碼鎖大門", width / 2, height / 2 - 100);
   
   textSize(24);
   if (isModelReady) {
@@ -394,7 +554,7 @@ function startGame() {
     "Left": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null },
     "Right": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null }
   };
-  spawnTasks();     // 產生雙手圖形
+  spawnBlueprint(); // 產生第一關藍圖
 }
 
 function mousePressed() {
@@ -449,6 +609,13 @@ function drawHandSkeleton(hand, gameWidth, gameHeight, col) {
   }
 }
 
+// 檢查手掌是否捏合
+function isPinching(hand) {
+  let tipThumb = hand.keypoints[4];
+  let tipIndex = hand.keypoints[8];
+  return dist(tipThumb.x, tipThumb.y, tipIndex.x, tipIndex.y) < 40;
+}
+
 // 檢查手掌是否張開 (比五)
 function isHandOpen(hand) {
   let kp = hand.keypoints;
@@ -465,6 +632,24 @@ function isHandOpen(hand) {
     if (dTip < dPip) return false; // 只要有一根手指彎曲，就不算張開
   }
   return true; // 所有檢查的手指皆為伸直狀態
+}
+
+// 檢查手掌是否握拳
+function isFist(hand) {
+  let kp = hand.keypoints;
+  let foldedCount = 0;
+  let fingers = [
+    { tip: 8, pip: 6 },   // 食指
+    { tip: 12, pip: 10 }, // 中指
+    { tip: 16, pip: 14 }, // 無名指
+    { tip: 20, pip: 18 }  // 小指
+  ];
+  for (let f of fingers) {
+    let dTip = dist(kp[0].x, kp[0].y, kp[f.tip].x, kp[f.tip].y);
+    let dPip = dist(kp[0].x, kp[0].y, kp[f.pip].x, kp[f.pip].y);
+    if (dTip < dPip) foldedCount++;
+  }
+  return foldedCount >= 3; // 至少三根手指彎曲即判定為握拳
 }
 
 // 監聽視窗大小改變事件，確保永遠保持滿版
