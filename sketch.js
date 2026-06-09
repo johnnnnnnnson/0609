@@ -18,6 +18,12 @@ let lastTimeCheck = 0; // 紀錄上次更新時間的毫秒數
 let startHoverFrames = 0; // 開始畫面停頓幀數
 const START_HOVER_THRESHOLD = 60; // 停頓 60 幀 (約 1 秒) 進入遊戲
 
+// 左右手自由繪圖狀態追蹤
+let handStates = {
+  "Left": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null },
+  "Right": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null }
+};
+
 function setup() {
   // 調整畫布
   createCanvas(windowWidth, windowHeight);
@@ -41,31 +47,21 @@ function setup() {
 // 產生左右手雙重任務
 function spawnTasks() {
   tasks = [];
-  let gameWidth = width - uiWidth;
   
-  // 隨難度增加邊數 (從 3 邊開始，每兩關增加 1 邊，最多 8 邊)
-  let sides = min(3 + floor((level - 1) / 2), 8); 
+  // 決定此關卡的題目難度 (邊數)
+  let maxSides = min(3 + floor((level - 1) / 2), 6);
+  let leftSides = floor(random(3, maxSides + 1));
+  let rightSides = floor(random(3, maxSides + 1));
   
-  // 左手任務 (畫面左半邊，青色)
-  tasks.push(createShapeTask("Left", gameWidth / 4, height / 2, sides, color(0, 255, 255)));
-  // 右手任務 (畫面右半邊，洋紅色)
-  tasks.push(createShapeTask("Right", gameWidth * 3 / 4, height / 2, sides, color(255, 100, 255)));
+  // 左手任務
+  tasks.push({ requiredHand: "Left", targetSides: leftSides, name: getShapeName(leftSides), color: color(0, 255, 255), completed: false });
+  // 右手任務
+  tasks.push({ requiredHand: "Right", targetSides: rightSides, name: getShapeName(rightSides), color: color(255, 100, 255), completed: false });
 }
 
-function createShapeTask(handType, cx, cy, sides, col) {
-  let shape = [];
-  let r = random(80, 150);
-  for (let i = 0; i < sides; i++) {
-    let angle = map(i, 0, sides, 0, TWO_PI) - HALF_PI; // 從正上方開始
-    let angleOffset = random(-0.2, 0.2); // 角度偏移，增加不規則感
-    shape.push({ x: cx + r * cos(angle + angleOffset), y: cy + r * sin(angle + angleOffset) });
-  }
-  shape.push({ x: shape[0].x, y: shape[0].y }); // 封閉圖形
-  
-  return {
-    shape: shape, targetIndex: 0, hoverFrames: 0, requiredHand: handType,
-    activeFingerPos: null, completed: false, color: col
-  };
+function getShapeName(sides) {
+  const names = { 3: "三角形", 4: "四邊形", 5: "五邊形", 6: "六邊形", 7: "七邊形", 8: "八邊形" };
+  return names[sides] || sides + "邊形";
 }
 
 function drawGameScreen() {
@@ -100,10 +96,10 @@ function drawGameScreen() {
     drawHandSkeleton(hand, gameWidth, height, col);
   }
   
-  // 更新與檢查左右手任務進度
-  updateTasks(gameWidth, height);
+  // 更新與檢查左右手自由繪製邏輯
+  processFreeDrawing(gameWidth, height);
   
-  drawTasks();
+  drawFreeDrawing();
   
   // ===============================
   // 2. 側邊引導專區 UI
@@ -120,76 +116,41 @@ function drawGameScreen() {
   text("補牆大師", uiCenterX, 50);
   
   textSize(24);
-  text("關卡: " + level, uiCenterX, 120);
+  text("關卡: " + level, uiCenterX, 100);
   
   // 顯示分數
   fill(100);
-  text("分數: " + score, uiCenterX, 170);
+  text("分數: " + score, uiCenterX, 140);
   
   // 顯示時間
   if (timeLeft <= 10) fill(255, 50, 50); // 剩下 10 秒時變紅色警告
   else fill(50);
-  text("時間: " + timeLeft + "s", uiCenterX, 220);
+  text("時間: " + timeLeft + "s", uiCenterX, 180);
+
+  // 顯示左右手任務
+  textSize(20);
+  for (let i = 0; i < tasks.length; i++) {
+    let t = tasks[i];
+    let yPos = 260 + i * 90;
+    if (t.completed) {
+      fill(150);
+      text("✅ 完成", uiCenterX, yPos);
+    } else {
+      fill(t.color);
+      let handStr = t.requiredHand === "Left" ? "左手 (青色)" : "右手 (紫色)";
+      text(handStr, uiCenterX, yPos - 15);
+      text("畫出 " + t.name, uiCenterX, yPos + 15);
+    }
+  }
 
   textSize(16);
   fill(150);
-  text("青手對青點，紫手對紫點\n停頓鎖定，移動拉線\n(隱藏未來路徑)", uiCenterX, 300);
+  text("停頓建立頂點，移動畫線\n連回起點以完成圖形\n(依題目自由繪製)", uiCenterX, height - 80);
 }
 
-function drawTasks() {
-  for (let t of tasks) {
-    if (t.completed) {
-      // 完成時畫出實心圖形
-      fill(t.color.levels[0], t.color.levels[1], t.color.levels[2], 100);
-      stroke(t.color);
-      strokeWeight(4);
-      beginShape();
-      for (let pt of t.shape) vertex(pt.x, pt.y);
-      endShape(CLOSE);
-      continue;
-    }
-
-    // 1. 畫已經連好的線
-    stroke(t.color);
-    strokeWeight(8);
-    noFill();
-    beginShape();
-    for (let i = 0; i < t.targetIndex; i++) {
-      vertex(t.shape[i].x, t.shape[i].y);
-    }
-    endShape();
-    
-    // 2. 畫正在連的動態半透明線
-    if (t.targetIndex > 0 && t.activeFingerPos) {
-      stroke(t.color.levels[0], t.color.levels[1], t.color.levels[2], 150);
-      let lastPt = t.shape[t.targetIndex - 1];
-      line(lastPt.x, lastPt.y, t.activeFingerPos.x, t.activeFingerPos.y);
-    }
-
-    // 3. 畫目前的目標點 (隱藏未來的點)
-    let pt = t.shape[t.targetIndex];
-    if (pt) {
-      noStroke();
-      fill(t.color);
-      circle(pt.x, pt.y, 40);
-
-      // 停頓進度條
-      if (t.hoverFrames > 0) {
-        stroke(255);
-        strokeWeight(4);
-        noFill();
-        let progressAngle = map(t.hoverFrames, 0, HOVER_THRESHOLD, 0, TWO_PI);
-        arc(pt.x, pt.y, 60, 60, -HALF_PI, -HALF_PI + progressAngle);
-      }
-    }
-  }
-}
-
-// 獨立更新左右手任務
-function updateTasks(gameWidth, gameHeight) {
-  if (tasks.length === 0) return;
-
-  // 依照左右手整理食指座標
+// 獨立處理左右手自由繪圖邏輯
+function processFreeDrawing(gameWidth, gameHeight) {
+  // 收集畫面上被偵測到的食指座標
   let indexFingers = {};
   for (let i = 0; i < hands.length; i++) {
     let hand = hands[i];
@@ -199,47 +160,146 @@ function updateTasks(gameWidth, gameHeight) {
     indexFingers[hand.handedness] = { x: gameWidth - mappedX, y: mappedY }; // 水平翻轉
   }
   
-  let allCompleted = true;
-  
-  for (let t of tasks) {
-    if (t.completed) continue;
-    allCompleted = false;
-
-    t.activeFingerPos = null;
-    let isHovering = false;
-    let targetPt = t.shape[t.targetIndex];
+  let handsToProcess = ["Left", "Right"];
+  for (let h of handsToProcess) {
+    let state = handStates[h];
+    let finger = indexFingers[h];
     
-    // 只抓取對應手的食指
-    let finger = indexFingers[t.requiredHand];
-    if (finger) {
-      t.activeFingerPos = finger; // 用於畫牽引線
-      if (dist(finger.x, finger.y, targetPt.x, targetPt.y) < 50) {
-        isHovering = true;
-      }
+    // 如果該手已完成任務，就不處理繪圖
+    let task = tasks.find(t => t.requiredHand === h);
+    if (!task || task.completed) {
+      state.points = [];
+      state.hoverFrames = 0;
+      continue;
     }
 
-    if (isHovering) {
-      t.hoverFrames++;
-      if (t.hoverFrames >= HOVER_THRESHOLD) {
-        t.targetIndex++; // 成功停頓，目標推進
-        t.hoverFrames = 0;
+    if (finger) {
+      state.currentPos = finger;
       
-        if (t.targetIndex >= t.shape.length) {
-          t.completed = true;
-          score += 25 + (level * 5); // 單一圖形完成加分
+      if (!state.lastPos) {
+        state.lastPos = { x: finger.x, y: finger.y };
+      }
+      
+      let d = dist(finger.x, finger.y, state.lastPos.x, state.lastPos.y);
+      
+      if (state.cooldown) {
+        // 必須離開上次建立的頂點一段距離，才能繼續建立新點
+        if (d > 40) {
+          state.cooldown = false;
+          state.lastPos = { x: finger.x, y: finger.y };
+          state.hoverFrames = 0;
+        }
+      } else {
+        if (d < 20) { // 手指幾乎停頓
+          state.hoverFrames++;
+          if (state.hoverFrames >= HOVER_THRESHOLD) {
+            // 判斷是否要封閉圖形 (距離起點很近，且大於等於 3 個點)
+            let closed = false;
+            if (state.points.length >= 3) {
+              let firstPt = state.points[0];
+              if (dist(finger.x, finger.y, firstPt.x, firstPt.y) < 50) {
+                closed = true;
+              }
+            }
+            
+            if (closed) {
+              checkTaskCompletion(h, state.points.length);
+              state.points = []; // 畫完後清空重新開始
+            } else {
+              // 加入新頂點
+              state.points.push({ x: finger.x, y: finger.y });
+            }
+            
+            state.cooldown = true;
+            state.hoverFrames = 0;
+          }
+        } else {
+          // 手指移動中，重置停頓時間並更新最後位置
+          state.hoverFrames = Math.max(0, state.hoverFrames - 2);
+          state.lastPos = { x: finger.x, y: finger.y };
         }
       }
     } else {
-      t.hoverFrames = Math.max(0, t.hoverFrames - 2);
+      state.currentPos = null;
+      state.hoverFrames = Math.max(0, state.hoverFrames - 2);
+    }
+  }
+}
+
+function checkTaskCompletion(handType, vertexCount) {
+  for (let t of tasks) {
+    if (t.requiredHand === handType && !t.completed) {
+      // 檢查頂點數量是否符合任務要求
+      if (t.targetSides === vertexCount) {
+        t.completed = true;
+        score += 30 + level * 10; // 答對加分
+      }
+      // 若畫錯形狀（點數量不對），剛好也會在上個步驟被清空重來
     }
   }
   
-  // 如果所有任務 (左右手) 都畫完了
-  if (tasks.length > 0 && allCompleted) {
-    level++; 
-    timeLeft += 5; 
-    tasks = []; // 暫時清空
-    setTimeout(spawnTasks, 1000); // 1秒後產生新關卡
+  // 檢查是否雙手都已完成
+  if (tasks.length > 0 && tasks.every(t => t.completed)) {
+    level++;
+    timeLeft += 10; // 獎勵時間
+    tasks = []; // 暫時清空避免重複觸發
+    setTimeout(spawnTasks, 1500); // 1.5秒後產生新關卡
+  }
+}
+
+function drawFreeDrawing() {
+  let handsToProcess = ["Left", "Right"];
+  for (let h of handsToProcess) {
+    let state = handStates[h];
+    let task = tasks.find(t => t.requiredHand === h);
+    if (!task || task.completed) continue;
+    
+    let col = task.color;
+    
+    if (state.points.length > 0) {
+      // 1. 畫已連好的實線
+      stroke(col);
+      strokeWeight(8);
+      noFill();
+      beginShape();
+      for (let pt of state.points) {
+        vertex(pt.x, pt.y);
+      }
+      endShape();
+      
+      // 2. 畫動態連線與引導起點
+      if (state.currentPos && !state.cooldown) {
+        let lastPt = state.points[state.points.length - 1];
+        stroke(col.levels[0], col.levels[1], col.levels[2], 150);
+        line(lastPt.x, lastPt.y, state.currentPos.x, state.currentPos.y);
+        
+        // 當可以封閉圖形時，高亮起點
+        if (state.points.length >= 3) {
+          let firstPt = state.points[0];
+          if (dist(state.currentPos.x, state.currentPos.y, firstPt.x, firstPt.y) < 50) {
+            fill(255, 255, 0, 200);
+            noStroke();
+            circle(firstPt.x, firstPt.y, 50);
+          }
+        }
+      }
+      
+      // 3. 畫頂點
+      noStroke();
+      fill(col);
+      for (let pt of state.points) {
+        circle(pt.x, pt.y, 24);
+      }
+    }
+    
+    // 4. 畫停頓進度條 (環狀)
+    if (state.hoverFrames > 0 && state.lastPos && !state.cooldown) {
+      stroke(255);
+      strokeWeight(6);
+      noFill();
+      let progressAngle = map(state.hoverFrames, 0, HOVER_THRESHOLD, 0, TWO_PI);
+      arc(state.lastPos.x, state.lastPos.y, 70, 70, -HALF_PI, -HALF_PI + progressAngle);
+    }
   }
 }
 
