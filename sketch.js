@@ -330,6 +330,10 @@ function startGame() {
   timeLeft = 60;    // 重置時間為 60 秒
   lastTimeCheck = millis(); // 記錄開始時間
   startHoverFrames = 0; // 重置停頓計時
+  handStates = {
+    "Left": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null },
+    "Right": { points: [], hoverFrames: 0, lastPos: null, cooldown: false, currentPos: null }
+  };
   spawnTasks();     // 產生雙手圖形
 }
 
